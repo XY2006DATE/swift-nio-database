@@ -12,7 +12,7 @@
 
 ```swift
 // 包依赖
-.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.1.0")
+.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.1.1")
 
 // 目标依赖
 .product(name: "NIODatabaseAsync", package: "swift-nio-database")
@@ -21,6 +21,8 @@
 ## 查询服务器版本
 
 MySQL 和 MariaDB 使用 `.mysql`，默认端口为 3306。PostgreSQL 使用 `.postgresql`，默认端口为 5432，数据库名留空时使用用户名。`host` 只填主机名或不带方括号的 IP 地址，自定义端口通过 `port` 指定。默认启用 TLS 并验证服务器证书，验证失败时不会降级为明文连接。
+
+若服务器使用私有 CA，请将单张 DER 编码的 CA 证书作为 `Data` 传入 `DatabaseConfiguration` 的 `tlsCACertificateDER` 参数。此连接将仅信任该证书，并继续校验服务器主机名或 IP 地址。省略该参数时使用系统信任设置。关闭 TLS 时传入证书或提供无效的 DER 数据会抛出 `DatabaseError.invalidConfiguration`。
 
 ```swift
 import NIODatabaseAsync
@@ -51,6 +53,8 @@ func serverVersion(engine: DatabaseEngine, host: String, database: String,
 直接运行 `swift test` 执行离线测试。
 
 要运行集成测试，请在 `127.0.0.1` 准备可丢弃的实例，按需设置 `MYSQL_TEST_PORT`、`MARIADB_TEST_PORT` 或 `POSTGRES_TEST_PORT`，并设置 `DB_TEST_USERNAME`、`DB_TEST_PASSWORD` 和 `DB_TEST_DATABASE`，然后运行 `swift test`。测试实例需启用密码认证并允许创建临时表。常规测试使用本机明文连接，另有一项测试确认缺少适用于 `127.0.0.1` 的受信任证书时 TLS 连接会失败。
+
+要额外测试私有 CA，可将对应的 `MYSQL_TEST_CA_DER`、`MARIADB_TEST_CA_DER` 或 `POSTGRES_TEST_CA_DER` 设为本地 DER 证书的文件路径。服务器证书须由该 CA 签发，并在 SAN 中包含 IP 地址 `127.0.0.1`。
 
 ## 许可证与依赖
 

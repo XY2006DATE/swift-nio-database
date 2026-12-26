@@ -12,7 +12,7 @@ Requires Swift 6.2 or later. Supports iOS 16+, macOS 13+ and visionOS 1+.
 
 ```swift
 // Package dependencies
-.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.1.0")
+.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.1.1")
 
 // Target dependencies
 .product(name: "NIODatabaseAsync", package: "swift-nio-database")
@@ -21,6 +21,8 @@ Requires Swift 6.2 or later. Supports iOS 16+, macOS 13+ and visionOS 1+.
 ## Read the server version
 
 Choose `.mysql` for MySQL or MariaDB (port 3306) and `.postgresql` for PostgreSQL (port 5432). PostgreSQL uses the username as the database name if left blank. Pass a hostname or unbracketed IP address as `host` and override `port` separately. TLS verifies the server certificate by default. Verification failures end the connection attempt.
+
+For a private CA, pass a single DER-encoded CA certificate as `Data` in `DatabaseConfiguration`’s `tlsCACertificateDER` parameter. The connection trusts only this anchor and still checks the server hostname or IP address. Omit it to use system trust. Invalid DER or supplying a certificate with TLS disabled throws `DatabaseError.invalidConfiguration`.
 
 ```swift
 import NIODatabaseAsync
@@ -51,6 +53,8 @@ func serverVersion(engine: DatabaseEngine, host: String, database: String,
 Run `swift test` for offline tests.
 
 For integration tests, use disposable instances on `127.0.0.1`. Set `MYSQL_TEST_PORT`, `MARIADB_TEST_PORT` or `POSTGRES_TEST_PORT` for each engine to test. Set `DB_TEST_USERNAME`, `DB_TEST_PASSWORD` and `DB_TEST_DATABASE`, then run `swift test`. Enable password authentication and grant permission to create temporary tables. Most checks use local plaintext connections. A separate check expects TLS to fail without a trusted certificate for `127.0.0.1`.
+
+To also test a private CA, point `MYSQL_TEST_CA_DER`, `MARIADB_TEST_CA_DER` or `POSTGRES_TEST_CA_DER` to its local DER file. The server certificate must be signed by that CA and include `127.0.0.1` as an IP subject alternative name.
 
 ## License and dependencies
 

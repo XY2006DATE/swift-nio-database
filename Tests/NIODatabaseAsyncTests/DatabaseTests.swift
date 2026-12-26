@@ -17,6 +17,24 @@ final class DatabaseTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testTLSConfiguration() throws {
+        for engine in [DatabaseEngine.mysql, .postgresql] {
+            func settings(tls: Bool = true, ca: Data? = nil) throws -> DatabaseConfiguration {
+                try DatabaseConfiguration(engine: engine, host: "localhost", username: "reader", password: "",
+                                          useTLS: tls, tlsCACertificateDER: ca)
+            }
+            let defaults = try XCTUnwrap(settings().tlsConfiguration)
+            XCTAssertEqual(defaults.certificateVerification, .fullVerification)
+            XCTAssertEqual(defaults.trustRoots, .default)
+            XCTAssertNil(try settings(tls: false).tlsConfiguration)
+            for malformed in [Data(), Data([0x30, 0x00]), Data("invalid".utf8)] {
+                XCTAssertThrowsError(try settings(ca: malformed)) { error in
+                    XCTAssertEqual(error as? DatabaseError, .invalidConfiguration)
+                }
+            }
+        }
+    }
+
     func testLimitAndNull() {
         let buffer = ResultBuffer(limit: 1)
         buffer.setColumns(["value", "value"])
@@ -47,9 +65,10 @@ final class DatabaseTests: XCTestCase, @unchecked Sendable {
         let username = try XCTUnwrap(env["DB_TEST_USERNAME"])
         let password = try XCTUnwrap(env["DB_TEST_PASSWORD"])
         let db = try XCTUnwrap(env["DB_TEST_DATABASE"])
-        func settings(password: String, tls: Bool = false, database: String) throws -> DatabaseConfiguration {
+        func settings(password: String, tls: Bool = false, database: String, ca: Data? = nil) throws -> DatabaseConfiguration {
             try DatabaseConfiguration(engine: engine, host: "127.0.0.1", port: port, username: username,
-                                      password: password, database: database, useTLS: tls, connectTimeout: 5)
+                                      password: password, database: database, useTLS: tls, connectTimeout: 5,
+                                      tlsCACertificateDER: ca)
         }
         let config = try settings(password: password, database: db)
         let client = try await DatabaseClient.connect(config)
@@ -106,6 +125,22 @@ final class DatabaseTests: XCTestCase, @unchecked Sendable {
             other.close()
             XCTFail("TLS must not downgrade or trust a self-signed server")
         } catch DatabaseError.tlsFailed {}
+        if let path = env[name + "_TEST_CA_DER"] {
+            let ca = try Data(contentsOf: URL(fileURLWithPath: path))
+            XCTAssertThrowsError(try settings(password: password, database: db, ca: ca))
+            XCTAssertThrowsError(try settings(password: password, tls: true, database: db, ca: ca + ca))
+            let secure = try settings(password: password, tls: true, database: db, ca: ca)
+            let tls = try XCTUnwrap(secure.tlsConfiguration)
+            XCTAssertEqual(tls.certificateVerification, .fullVerification)
+            XCTAssertTrue(tls.additionalTrustRoots.isEmpty)
+            guard case .certificates(let roots) = tls.trustRoots else { return XCTFail("Expected custom CA") }
+            XCTAssertEqual(roots.count, 1)
+            XCTAssertEqual(try roots.first?.toDERBytes(), Array(ca))
+            let verified = try await DatabaseClient.connect(secure)
+            defer { verified.close() }
+            let result = try await verified.query("SELECT 1")
+            XCTAssertEqual(result.rows, [["1"]])
+        }
         let waitSQL = engine == .mysql ? "SELECT SLEEP(5)" : "SELECT pg_sleep(5)"
         let running = Task { try await client.query(waitSQL) }
         try await Task.sleep(for: .milliseconds(150))

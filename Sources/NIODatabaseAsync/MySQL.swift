@@ -26,7 +26,7 @@ struct MySQLDriver: DatabaseDriver {
             try Task.checkCancellation()
             let connection = try await MySQLConnection.connect(
                 to: address, username: config.username, database: config.database,
-                password: config.password, tlsConfiguration: config.useTLS ? .makeClientConfiguration() : nil,
+                password: config.password, tlsConfiguration: config.tlsConfiguration,
                 enforceTLS: config.useTLS, serverHostname: literal == nil ? config.host : nil,
                 logger: logger, on: MultiThreadedEventLoopGroup.singleton.next()
             ).get()

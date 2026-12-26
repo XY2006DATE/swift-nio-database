@@ -1,4 +1,5 @@
 import Foundation
+import NIOSSL
 
 public enum DatabaseEngine: Sendable {
     /// The MySQL protocol is also used by MariaDB.
@@ -16,10 +17,24 @@ public struct DatabaseConfiguration: Sendable, CustomStringConvertible, CustomDe
     public let database: String
     public let useTLS: Bool
     public let connectTimeout: Int
+    private let tlsCA: NIOSSLCertificate?
+
+    var tlsConfiguration: TLSConfiguration? {
+        guard useTLS else { return nil }
+        var settings = TLSConfiguration.makeClientConfiguration()
+        if let tlsCA {
+            // Replace the default roots, keeping full chain and hostname/IP verification.
+            settings.trustRoots = .certificates([tlsCA])
+        }
+        return settings
+    }
 
     /// Supply a bare hostname or unbracketed IP address. Timeouts are in seconds.
+    /// When supplied, tlsCACertificateDER must contain one DER certificate and becomes
+    /// this session's only trust anchor. Omitting it preserves system trust.
     public init(engine: DatabaseEngine, host: String, port: Int? = nil, username: String,
-                password: String, database: String = "", useTLS: Bool = true, connectTimeout: Int = 20) throws {
+                password: String, database: String = "", useTLS: Bool = true, connectTimeout: Int = 20,
+                tlsCACertificateDER: Data? = nil) throws {
         let port = port ?? engine.defaultPort
         guard (1...65535).contains(port), (1...300).contains(connectTimeout),
               (1...255).contains(host.utf8.count),
@@ -27,6 +42,17 @@ public struct DatabaseConfiguration: Sendable, CustomStringConvertible, CustomDe
               !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               [host, username, database].allSatisfy({ $0.rangeOfCharacter(from: .controlCharacters) == nil }),
               !password.utf8.contains(0) else { throw DatabaseError.invalidConfiguration }
+        if let der = tlsCACertificateDER {
+            // NIOSSL can parse the first certificate in a buffer with trailing data.
+            // Require the entire input to encode exactly one DER certificate.
+            guard useTLS, !der.isEmpty,
+                  let certificate = try? NIOSSLCertificate(bytes: Array(der), format: .der),
+                  let encoded = try? certificate.toDERBytes(), der.elementsEqual(encoded)
+            else { throw DatabaseError.invalidConfiguration }
+            tlsCA = certificate
+        } else {
+            tlsCA = nil
+        }
         self.engine = engine
         self.host = host
         self.port = port

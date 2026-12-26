@@ -12,9 +12,8 @@ struct PostgresDriver: DatabaseDriver {
         _ config: DatabaseConfiguration, onClose: @escaping @Sendable () -> Void
     ) async throws -> Self {
         var tls = PostgresConnection.Configuration.TLS.disable
-        if config.useTLS {
+        if let settings = config.tlsConfiguration {
             // PostgresNIO supplies the DNS hostname for SNI, or validates the peer IP for literals.
-            let settings = TLSConfiguration.makeClientConfiguration()
             do {
                 tls = .require(try NIOSSLContext(configuration: settings))
             } catch {

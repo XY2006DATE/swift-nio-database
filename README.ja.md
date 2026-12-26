@@ -12,7 +12,7 @@ Swift 6.2 以降が必要です。iOS 16 以降、macOS 13 以降、visionOS 1 �
 
 ```swift
 // パッケージの依存関係
-.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.1.0")
+.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.1.1")
 
 // ターゲットの依存関係
 .product(name: "NIODatabaseAsync", package: "swift-nio-database")
@@ -21,6 +21,8 @@ Swift 6.2 以降が必要です。iOS 16 以降、macOS 13 以降、visionOS 1 �
 ## サーバーのバージョンを取得する
 
 MySQL と MariaDB には `.mysql`（既定のポートは 3306）、PostgreSQL には `.postgresql`（5432）を指定します。PostgreSQL でデータベース名を空にすると、ユーザー名が使われます。`host` にはホスト名または角括弧なしの IP アドレスを指定します。ポートを変更する場合は `port` を指定してください。既定で TLS を使ってサーバー証明書を検証し、検証に失敗すると接続を中止します。
+
+プライベート CA を使う場合は、DER 形式の CA 証明書 1 枚を `Data` として `DatabaseConfiguration` の `tlsCACertificateDER` に指定します。この接続ではその証明書だけを信頼し、サーバーのホスト名または IP アドレスも検証します。省略時はシステムの信頼設定を使用します。DER データが無効な場合や TLS を無効にして証明書を渡した場合は `DatabaseError.invalidConfiguration` が発生します。
 
 ```swift
 import NIODatabaseAsync
@@ -51,6 +53,8 @@ func serverVersion(engine: DatabaseEngine, host: String, database: String,
 `swift test` でオフラインテストを実行できます。
 
 結合テストには `127.0.0.1` 上の使い捨てインスタンスを用意します。対象に合わせて `MYSQL_TEST_PORT`、`MARIADB_TEST_PORT`、`POSTGRES_TEST_PORT` を選び、`DB_TEST_USERNAME`、`DB_TEST_PASSWORD`、`DB_TEST_DATABASE` とともに設定して `swift test` を実行します。パスワード認証と一時テーブルの作成権限が必要です。通常のテストは TLS なしで実行し、別途 `127.0.0.1` 用の信頼できる証明書がない場合に TLS 接続が失敗することも確認します。
+
+プライベート CA もテストするには、`MYSQL_TEST_CA_DER`、`MARIADB_TEST_CA_DER`、`POSTGRES_TEST_CA_DER` のうち対象の変数にローカルの DER ファイルのパスを設定します。サーバー証明書はその CA が署名し、SAN に IP アドレス `127.0.0.1` を含む必要があります。
 
 ## ライセンスと依存関係
 

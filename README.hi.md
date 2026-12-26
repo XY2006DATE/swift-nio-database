@@ -12,7 +12,7 @@ Swift 6.2 या इससे नया संस्करण चाहिए।
 
 ```swift
 // पैकेज की निर्भरताएँ
-.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.1.0")
+.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.1.1")
 
 // टारगेट की निर्भरताएँ
 .product(name: "NIODatabaseAsync", package: "swift-nio-database")
@@ -21,6 +21,8 @@ Swift 6.2 या इससे नया संस्करण चाहिए।
 ## सर्वर का संस्करण पता करें
 
 MySQL और MariaDB के लिए `.mysql` (डिफ़ॉल्ट पोर्ट 3306) और PostgreSQL के लिए `.postgresql` (डिफ़ॉल्ट पोर्ट 5432) चुनें। PostgreSQL में डेटाबेस का नाम खाली छोड़ने पर उपयोगकर्ता का नाम लिया जाता है। `host` में सिर्फ़ होस्ट का नाम या बिना वर्ग कोष्ठक वाला IP पता दें। अलग पोर्ट के लिए `port` सेट करें। डिफ़ॉल्ट रूप से TLS के ज़रिए सर्वर के प्रमाणपत्र की जाँच होती है। जाँच विफल होने पर कनेक्शन का प्रयास रुक जाता है।
+
+निजी CA के लिए DER फ़ॉर्मैट में एक CA प्रमाणपत्र `Data` के रूप में `DatabaseConfiguration` के `tlsCACertificateDER` पैरामीटर में दें। यह कनेक्शन सिर्फ़ उसी प्रमाणपत्र पर भरोसा करता है और सर्वर के होस्ट नाम या IP पते की जाँच भी करता है। पैरामीटर छोड़ देने पर सिस्टम की ट्रस्ट सेटिंग लागू होती हैं। अमान्य DER डेटा देने या TLS बंद होने पर प्रमाणपत्र देने से `DatabaseError.invalidConfiguration` मिलता है।
 
 ```swift
 import NIODatabaseAsync
@@ -51,6 +53,8 @@ func serverVersion(engine: DatabaseEngine, host: String, database: String,
 ऑफ़लाइन टेस्ट के लिए `swift test` चलाएँ।
 
 इंटीग्रेशन टेस्ट के लिए `127.0.0.1` पर अस्थायी इंस्टेंस तैयार करें। हर चुने गए इंजन के लिए `MYSQL_TEST_PORT`, `MARIADB_TEST_PORT` या `POSTGRES_TEST_PORT` सेट करें। फिर `DB_TEST_USERNAME`, `DB_TEST_PASSWORD` और `DB_TEST_DATABASE` सेट करके `swift test` चलाएँ। पासवर्ड से प्रमाणीकरण और अस्थायी टेबल बनाने की अनुमति ज़रूरी है। सामान्य जाँच TLS बंद रखकर होती है। एक अलग टेस्ट में यह जाँचा जाता है कि `127.0.0.1` के लिए भरोसेमंद प्रमाणपत्र न होने पर TLS कनेक्शन विफल हो।
+
+निजी CA की जाँच के लिए `MYSQL_TEST_CA_DER`, `MARIADB_TEST_CA_DER` या `POSTGRES_TEST_CA_DER` में स्थानीय DER फ़ाइल का पथ दें। सर्वर के प्रमाणपत्र पर उसी CA के हस्ताक्षर होने चाहिए और उसके SAN में IP पता `127.0.0.1` शामिल होना चाहिए।
 
 ## लाइसेंस और निर्भरताएँ
 
