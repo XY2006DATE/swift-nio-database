@@ -12,7 +12,7 @@
 
 ```swift
 // Зависимости пакета
-.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.2.0")
+.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.2.1")
 
 // Зависимости цели
 .product(name: "NIODatabaseAsync", package: "swift-nio-database")

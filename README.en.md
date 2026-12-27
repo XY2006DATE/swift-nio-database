@@ -12,7 +12,7 @@ Requires Swift 6.2 or later. Supports iOS 16+, macOS 13+ and visionOS 1+.
 
 ```swift
 // Package dependencies
-.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.2.0")
+.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.2.1")
 
 // Target dependencies
 .product(name: "NIODatabaseAsync", package: "swift-nio-database")

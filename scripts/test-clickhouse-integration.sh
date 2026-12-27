@@ -9,36 +9,67 @@ import base64, http.server, os, pathlib, secrets, shutil, socket, ssl, subproces
 password = secrets.token_hex(16)
 
 class Fixture(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
     redirected = False
 
     def log_message(self, *args):
         pass
 
+    def reply(self, body=b'', status=200, code=None, location=None):
+        self.send_response(status)
+        self.send_header('Content-Length', str(len(body)))
+        if code:
+            self.send_header('X-ClickHouse-Exception-Code', code)
+        if location:
+            self.send_header('Location', location)
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         target = urllib.parse.urlparse(self.path)
         params = urllib.parse.parse_qs(target.query)
         body = self.rfile.read(int(self.headers['Content-Length']))
+        if target.path != '/':
+            Fixture.redirected = True
+            return self.reply(status=404)
         auth = 'Basic ' + base64.b64encode(f'test:{password}'.encode()).decode()
         assert self.headers['Authorization'] == auth
         assert self.headers['X-ClickHouse-Format'] == 'TabSeparatedWithNamesAndTypes'
-        assert password not in self.path
-        if target.path != '/':
-            Fixture.redirected = True
-        elif body == b'REDIRECT':
-            self.send_response(307)
-            self.send_header('Location', '/redirected')
+        assert password not in self.path and 'session_id' in params
+        if body == b'SELECT 1 AS connected':
+            return self.reply(b'connected\nUInt8\n1\n')
+        assert params.get('session_check') == ['1']
+        if body == b'SELECT 42 AS answer':
+            return self.reply(b'answer\nUInt8\n42\n')
+        if body == b'SELECT unknownColumn':
+            return self.reply(b'Code: 47. DB::Exception: Unknown identifier unknownColumn\n', 404, '47')
+        if body == b'REDIRECT':
+            return self.reply(status=307, location='/redirected')
+        if body == b'EXPIRED':
+            return self.reply(status=500, code='372')
+        if body == b'SELECT number FROM numbers(4)':
+            self.send_response(200)
+            self.send_header('Transfer-Encoding', 'chunked')
             self.end_headers()
+            # Split both the TSV schema and the last retained row across chunks.
+            try:
+                for part in [b'num', b'ber\nUI', b'nt64\n0\n1', b'\n2\n3\n']:
+                    self.wfile.write(b'%X\r\n' % len(part) + part + b'\r\n')
+                self.wfile.write(b'0\r\n\r\n')
+            except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
+                pass  # A bounded client may close the stream as soon as it sees the extra row.
             return
-        elif body == b'EXPIRED':
-            self.send_response(500)
-            self.send_header('X-ClickHouse-Exception-Code', '372')
-            self.end_headers()
+        if body == b'SELECT sleep(8)':
+            # Signal the test only once a query is in flight. Wait for cancellation.
+            (work / 'slow-started').touch()
+            self.connection.settimeout(8)
+            try:
+                self.connection.recv(1)
+            except OSError:
+                pass
+            self.close_connection = True
             return
-        else:
-            assert body == b'SELECT 1 AS connected' and 'session_id' in params
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b'connected\nUInt8\n1\n')
+        self.reply(status=400)
 
 with tempfile.TemporaryDirectory(prefix='ec-clickhouse-') as temp:
     work = pathlib.Path(temp)
@@ -51,32 +82,55 @@ CN=EC ClickHouse Test CA
 [ca]
 basicConstraints=critical,CA:TRUE
 keyUsage=critical,keyCertSign,cRLSign
-[extensions]
+[dns]
 subjectAltName=DNS:localhost
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
+[ip]
+subjectAltName=IP:127.0.0.1
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
 """)
-    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-sha256',
-                    '-config', 'cert.cnf', '-keyout', 'root.pem', '-out', 'ca.pem'],
-                   cwd=work, check=True, stderr=subprocess.PIPE)
-    subprocess.run(['openssl', 'req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost',
-                    '-keyout', 'key.pem', '-out', 'request.csr'], cwd=work, check=True, stderr=subprocess.PIPE)
-    subprocess.run(['openssl', 'x509', '-req', '-in', 'request.csr', '-CA', 'ca.pem', '-CAkey', 'root.pem',
-                    '-CAcreateserial', '-days', '1', '-extfile', 'cert.cnf', '-extensions', 'extensions',
-                    '-out', 'cert.pem'], cwd=work, check=True, stderr=subprocess.PIPE)
-    subprocess.run(['openssl', 'x509', '-in', 'ca.pem', '-outform', 'DER', '-out', 'ca.der'], cwd=work, check=True)
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.load_cert_chain(work / 'cert.pem', work / 'key.pem')
-    env = {k: v for k, v in os.environ.items() if not k.startswith('CLICKHOUSE_TEST_')}
-    env['CLICKHOUSE_TEST_PASSWORD'] = password
-    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
+    def openssl(*args):
+        subprocess.run(['openssl', *args], cwd=work, check=True, stderr=subprocess.PIPE)
+
+    for name in ['ca', 'unrelated']:
+        openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-sha256',
+                '-config', 'cert.cnf', '-subj', f'/CN=EC Test {name}',
+                '-keyout', name + '.key', '-out', name + '.pem')
+        openssl('x509', '-in', name + '.pem', '-outform', 'DER', '-out', name + '.der')
+
+    def fixture(kind):
+        openssl('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=EC HTTPS fixture',
+                '-keyout', kind + '.key', '-out', kind + '.csr')
+        openssl('x509', '-req', '-in', kind + '.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
+                '-CAcreateserial', '-days', '1', '-extfile', 'cert.cnf', '-extensions', kind,
+                '-out', kind + '.pem')
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(work / (kind + '.pem'), work / (kind + '.key'))
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        subprocess.run(['swift', 'test', '--filter', 'ClickHouseTests/testTransport'],
-                       env={**env, 'CLICKHOUSE_TEST_TLS_PORT': str(server.server_port),
-                            'CLICKHOUSE_TEST_CA': str(work / 'ca.der')}, check=True)
-        server.shutdown()
+        return server
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith('CLICKHOUSE_TEST_')}
+    env['CLICKHOUSE_TEST_PASSWORD'] = password
+    with fixture('dns') as dns, fixture('ip') as ip, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as plain:
+        threading.Thread(target=plain.serve_forever, daemon=True).start()
+        try:
+            subprocess.run(['swift', 'test', '--filter', 'ClickHouseTests/testTransport'],
+                           env={**env, 'CLICKHOUSE_TEST_TLS_PORT': str(dns.server_port),
+                                'CLICKHOUSE_TEST_HTTP_PORT': str(plain.server_port),
+                                'CLICKHOUSE_TEST_IP_PORT': str(ip.server_port),
+                                'CLICKHOUSE_TEST_CA': str(work / 'ca.der'),
+                                'CLICKHOUSE_TEST_WRONG_CA': str(work / 'unrelated.der'),
+                                'CLICKHOUSE_TEST_STARTED': str(work / 'slow-started')}, check=True)
+        finally:
+            dns.shutdown()
+            ip.shutdown()
+            plain.shutdown()
         assert not Fixture.redirected
 
     binary = os.getenv('CLICKHOUSE_BINARY') or shutil.which('clickhouse')

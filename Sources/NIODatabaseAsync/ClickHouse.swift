@@ -1,13 +1,23 @@
 import Foundation
 
 #if canImport(Security) && canImport(os)
-import Security
 import os
 
 /// Use a named HTTP session to keep USE, SET and temporary tables local to
 /// this connection. Refuse to silently recreate an expired session or retry SQL.
 final class ClickHouseDriver: DatabaseDriver {
-    private let transport: URLSession
+    private enum Transport {
+        case standard(URLSession)
+        case privateCA(ClickHouseHTTPS)
+
+        func close() {
+            switch self {
+            case .standard(let session): session.invalidateAndCancel()
+            case .privateCA(let client): client.close()
+            }
+        }
+    }
+    private let transport: Transport
     private let endpoint: URL
     private let authorization: String
     private let onClose: @Sendable () -> Void
@@ -30,12 +40,16 @@ final class ClickHouseDriver: DatabaseDriver {
         self.endpoint = endpoint
         authorization = "Basic " + Data("\(config.username):\(config.password)".utf8).base64EncodedString()
         self.onClose = onClose
-        let options = URLSessionConfiguration.ephemeral
-        options.urlCache = nil
-        options.urlCredentialStorage = nil
-        options.httpCookieStorage = nil
-        options.timeoutIntervalForResource = 3600
-        transport = URLSession(configuration: options, delegate: ClickHouseTrust(config), delegateQueue: nil)
+        if config.tlsCACertificateDER != nil {
+            transport = .privateCA(try ClickHouseHTTPS(config))
+        } else {
+            let options = URLSessionConfiguration.ephemeral
+            options.urlCache = nil
+            options.urlCredentialStorage = nil
+            options.httpCookieStorage = nil
+            options.timeoutIntervalForResource = 3600
+            transport = .standard(URLSession(configuration: options, delegate: ClickHouseTrust(), delegateQueue: nil))
+        }
     }
 
     static func connect(_ config: DatabaseConfiguration,
@@ -53,7 +67,7 @@ final class ClickHouseDriver: DatabaseDriver {
         return client
     }
 
-    deinit { transport.invalidateAndCancel() }
+    deinit { transport.close() }
 
     var isActive: Bool { active.withLock { $0 } }
 
@@ -63,7 +77,7 @@ final class ClickHouseDriver: DatabaseDriver {
             return connected
         }
         guard shouldClose else { return }
-        transport.invalidateAndCancel()
+        transport.close()
         onClose()
     }
 
@@ -89,7 +103,13 @@ final class ClickHouseDriver: DatabaseDriver {
         request.httpBody = Data(sql.utf8)
         do {
             try Task.checkCancellation()
-            let reply = try await ClickHouseResponse.read(request, from: transport, limit: limit)
+            let reply: DatabaseResult
+            switch transport {
+            case .standard(let session):
+                reply = try await ClickHouseResponse.read(request, from: session, limit: limit)
+            case .privateCA(let client):
+                reply = try await client.read(request, limit: limit)
+            }
             try Task.checkCancellation()
             guard isActive else { throw DatabaseError.closed }
             return reply
@@ -109,17 +129,8 @@ final class ClickHouseDriver: DatabaseDriver {
     }
 }
 
-/// Credentials are sent only to the configured endpoint. A profile CA
-/// replaces the system roots for this session and still checks the host.
+/// Use system trust for standard HTTPS and never forward credentials to a redirect.
 private final class ClickHouseTrust: NSObject, URLSessionTaskDelegate {
-    private let hostname: String
-    private let caDER: Data?
-
-    init(_ config: DatabaseConfiguration) {
-        hostname = config.host
-        caDER = config.tlsCACertificateDER
-    }
-
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
@@ -130,18 +141,7 @@ private final class ClickHouseTrust: NSObject, URLSessionTaskDelegate {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
             return completionHandler(.rejectProtectionSpace, nil)
         }
-        guard let der = caDER else {
-            return completionHandler(.performDefaultHandling, nil)
-        }
-        guard let trust = challenge.protectionSpace.serverTrust,
-              let ca = SecCertificateCreateWithData(nil, der as CFData),
-              SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, hostname as CFString)) == errSecSuccess,
-              SecTrustSetAnchorCertificates(trust, [ca] as CFArray) == errSecSuccess,
-              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
-              SecTrustEvaluateWithError(trust, nil) else {
-            return completionHandler(.cancelAuthenticationChallenge, nil)
-        }
-        completionHandler(.useCredential, URLCredential(trust: trust))
+        completionHandler(.performDefaultHandling, nil)
     }
 }
 
@@ -172,38 +172,57 @@ enum ClickHouseResponse {
     static func read(_ request: URLRequest, from session: URLSession, limit: Int) async throws -> DatabaseResult {
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw invalid }
-        let code = http.value(forHTTPHeaderField: "X-ClickHouse-Exception-Code")
-        if http.statusCode == 401 || ["192", "193", "194", "516"].contains(code) {
-            throw DatabaseError.authenticationFailed
-        }
-        if code == "372" { throw DatabaseError.closed }
-        if http.statusCode != 200 || code != nil {
-            var message = [UInt8]()
-            if code != nil {
-                for try await byte in bytes {
-                    if byte == 10 || message.count == 1024 { break }
-                    message.append(byte)
-                }
-            }
-            throw DatabaseError.server(code: code ?? "HTTP \(http.statusCode)", message: message.isEmpty
-                ? HTTPURLResponse.localizedString(forStatusCode: http.statusCode) : String(decoding: message, as: UTF8.self))
-        }
-        if let type = http.value(forHTTPHeaderField: "X-ClickHouse-Format"), type != format { throw invalid }
-
-        // Enforce the budget on decoded bytes, including chunked and compressed
-        // responses. Only complete rows are ever exposed to the browser.
-        var body = [UInt8]()
-        var lines = 0
+        defer { bytes.task.cancel() }
+        var reader = try Reader(status: http.statusCode, limit: limit) { http.value(forHTTPHeaderField: $0) }
         for try await byte in bytes {
-            if body.count == maxBytes || lines == limit + 2 {
-                bytes.task.cancel()
+            if let result = try reader.append(byte) { return result }
+        }
+        return try reader.finish()
+    }
+
+    /// Share error mapping and preview bounds between the two streaming HTTP clients.
+    struct Reader {
+        private let limit: Int
+        private let status: Int
+        private let code: String?
+        private let summary: String?
+        private var body = [UInt8]()
+        private var lines = 0
+
+        init(status: Int, limit: Int, header: (String) -> String?) throws {
+            self.limit = limit
+            self.status = status
+            code = header("X-ClickHouse-Exception-Code")
+            summary = header("X-ClickHouse-Summary")
+            if status == 401 || ["192", "193", "194", "516"].contains(code) {
+                throw DatabaseError.authenticationFailed
+            }
+            if code == "372" { throw DatabaseError.closed }
+            if code == nil {
+                guard status == 200 else { throw serverError() }
+                if let type = header("X-ClickHouse-Format"), type != format { throw invalid }
+            }
+        }
+
+        private func serverError() -> DatabaseError {
+            .server(code: code ?? "HTTP \(status)", message: body.isEmpty
+                ? HTTPURLResponse.localizedString(forStatusCode: status) : String(decoding: body, as: UTF8.self))
+        }
+
+        mutating func append(_ byte: UInt8) throws -> DatabaseResult? {
+            if code != nil {
+                if byte == 10 || body.count == 1024 { throw serverError() }
+            } else if body.count == maxBytes || lines == limit + 2 {
                 return try decode(body, limit: limit, truncated: true)
             }
             body.append(byte)
             if byte == 10 { lines += 1 }
+            return nil
         }
-        guard !body.isEmpty else {
-            let summary = http.value(forHTTPHeaderField: "X-ClickHouse-Summary")
+
+        func finish() throws -> DatabaseResult {
+            if code != nil { throw serverError() }
+            if !body.isEmpty { return try decode(body, limit: limit) }
             var affected: Int?
             if let summary,
                let object = try? JSONSerialization.jsonObject(with: Data(summary.utf8)) as? [String: Any],
@@ -212,7 +231,6 @@ enum ClickHouseResponse {
             }
             return DatabaseResult(columns: [], rows: [], affectedRows: affected)
         }
-        return try decode(body, limit: limit)
     }
     #endif
 

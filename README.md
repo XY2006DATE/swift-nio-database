@@ -12,7 +12,7 @@
 
 ```swift
 // 包依赖
-.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.2.0")
+.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.2.1")
 
 // 目标依赖
 .product(name: "NIODatabaseAsync", package: "swift-nio-database")

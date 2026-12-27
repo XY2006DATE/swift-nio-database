@@ -12,7 +12,7 @@ Swift 6.2 이상이 필요합니다. iOS 16 이상, macOS 13 이상, visionOS 1 
 
 ```swift
 // 패키지 의존성
-.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.2.0")
+.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.2.1")
 
 // 타깃 의존성
 .product(name: "NIODatabaseAsync", package: "swift-nio-database")

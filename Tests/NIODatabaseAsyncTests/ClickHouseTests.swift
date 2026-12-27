@@ -34,29 +34,80 @@ final class ClickHouseTests: XCTestCase, @unchecked Sendable {
 
     func testTransport() async throws {
         let env = ProcessInfo.processInfo.environment
-        guard let port = env["CLICKHOUSE_TEST_TLS_PORT"].flatMap(Int.init), let path = env["CLICKHOUSE_TEST_CA"] else {
+        guard let dnsPort = env["CLICKHOUSE_TEST_TLS_PORT"].flatMap(Int.init) else {
             throw XCTSkip("No local ClickHouse HTTPS fixture configured")
         }
-        let ca = try Data(contentsOf: URL(fileURLWithPath: path))
-        for (hostname, anchor) in [("localhost", nil), ("127.0.0.1", Optional(ca))] {
+        let ipPort = try XCTUnwrap(env["CLICKHOUSE_TEST_IP_PORT"].flatMap(Int.init))
+        let ca = try Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(env["CLICKHOUSE_TEST_CA"])))
+        let unrelated = try Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(env["CLICKHOUSE_TEST_WRONG_CA"])))
+        let started = try XCTUnwrap(env["CLICKHOUSE_TEST_STARTED"])
+        let invalid: [(Int, String, Data?)] = [
+            (dnsPort, "localhost", nil),
+            (dnsPort, "localhost", unrelated),
+            (dnsPort, "127.0.0.1", ca),
+            (ipPort, "localhost", ca)
+        ]
+        for (port, hostname, anchor) in invalid {
             do {
-                _ = try await connect(port, host: hostname, tls: true, ca: anchor)
-                XCTFail("Accepted wrong hostname or untrusted root")
+                let unexpected = try await connect(port, host: hostname, tls: true, ca: anchor)
+                unexpected.close()
+                XCTFail("Unexpected TLS success for \(hostname) with \(port == dnsPort ? "DNS" : "IP") SAN and \(anchor == ca ? "correct" : "untrusted") CA")
             } catch DatabaseError.tlsFailed {}
         }
-        let client = try await connect(port, host: "localhost", tls: true, ca: ca)
-        defer { client.close() }
+
+        let dnsClient = try await connect(dnsPort, host: "localhost", tls: true, ca: ca)
+        defer { dnsClient.close() }
+        let ipClient = try await connect(ipPort, tls: true, ca: ca)
+        defer { ipClient.close() }
+        let httpPort = try XCTUnwrap(env["CLICKHOUSE_TEST_HTTP_PORT"].flatMap(Int.init))
+        let plainClient = try await connect(httpPort)
+        defer { plainClient.close() }
+        for client in [dnsClient, ipClient, plainClient] {
+            let answer = try await client.query("SELECT 42 AS answer")
+            XCTAssertEqual(answer.columns, ["answer"])
+            XCTAssertEqual(answer.rows, [["42"]])
+            XCTAssertFalse(answer.truncated)
+            do {
+                _ = try await client.query("SELECT unknownColumn")
+                XCTFail("Accepted a server exception")
+            } catch DatabaseError.server(let code, let message) {
+                XCTAssertEqual(code, "47")
+                XCTAssertTrue(message.contains("unknownColumn"))
+            }
+            let chunked = try await client.query("SELECT number FROM numbers(4)", limit: 2)
+            XCTAssertEqual(chunked.columns, ["number"])
+            XCTAssertEqual(chunked.rows, [["0"], ["1"]])
+            XCTAssertTrue(chunked.truncated)
+            XCTAssertTrue(client.isActive)
+        }
+
         do {
-            _ = try await client.query("REDIRECT")
+            _ = try await dnsClient.query("REDIRECT")
             XCTFail("Allowed a redirect")
         } catch DatabaseError.server(let code, _) {
             XCTAssertEqual(code, "HTTP 307")
         }
         do {
-            _ = try await client.query("EXPIRED")
+            _ = try await dnsClient.query("EXPIRED")
             XCTFail("Reused an expired session")
         } catch DatabaseError.closed {}
-        XCTAssertFalse(client.isActive)
+        XCTAssertFalse(dnsClient.isActive)
+
+        let running = Task { try await ipClient.query("SELECT sleep(8)", timeout: 5) }
+        defer { running.cancel() }
+        for _ in 0..<200 {
+            if FileManager.default.fileExists(atPath: started) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: started), "Slow request never reached the server")
+        let cancellation = ContinuousClock.now
+        running.cancel()
+        do {
+            _ = try await running.value
+            XCTFail("Cancelled SQL completed")
+        } catch is CancellationError {}
+        XCTAssertLessThan(cancellation.duration(to: .now), .seconds(3))
+        XCTAssertFalse(ipClient.isActive)
     }
 
     func testServer() async throws {

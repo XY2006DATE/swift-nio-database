@@ -12,7 +12,7 @@ Swift 6.2 以降が必要です。iOS 16 以降、macOS 13 以降、visionOS 1 �
 
 ```swift
 // パッケージの依存関係
-.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.2.0")
+.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.2.1")
 
 // ターゲットの依存関係
 .product(name: "NIODatabaseAsync", package: "swift-nio-database")
