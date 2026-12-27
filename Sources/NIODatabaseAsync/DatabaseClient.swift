@@ -1,12 +1,6 @@
 import Foundation
+import NIOCore
 import NIOSSL
-
-public enum DatabaseEngine: Sendable {
-    /// The MySQL protocol is also used by MariaDB.
-    case mysql, postgresql
-
-    public var defaultPort: Int { self == .mysql ? 3306 : 5432 }
-}
 
 public struct DatabaseConfiguration: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     public let engine: DatabaseEngine
@@ -17,6 +11,7 @@ public struct DatabaseConfiguration: Sendable, CustomStringConvertible, CustomDe
     public let database: String
     public let useTLS: Bool
     public let connectTimeout: Int
+    let tlsCACertificateDER: Data?
     private let tlsCA: NIOSSLCertificate?
 
     var tlsConfiguration: TLSConfiguration? {
@@ -35,10 +30,13 @@ public struct DatabaseConfiguration: Sendable, CustomStringConvertible, CustomDe
     public init(engine: DatabaseEngine, host: String, port: Int? = nil, username: String,
                 password: String, database: String = "", useTLS: Bool = true, connectTimeout: Int = 20,
                 tlsCACertificateDER: Data? = nil) throws {
-        let port = port ?? engine.defaultPort
+        let port = port ?? engine.defaultPort(useTLS: useTLS)
+        let username = username.isEmpty && (engine == .redis || engine == .clickhouse) ? "default" : username
         guard (1...65535).contains(port), (1...300).contains(connectTimeout),
               (1...255).contains(host.utf8.count),
-              !host.contains(where: { $0.isWhitespace || "/@?#\\[]".contains($0) }),
+              !host.unicodeScalars.contains(where: { $0.properties.isWhitespace || "/@?#%\\[]".unicodeScalars.contains($0) }),
+              !host.utf8.contains(58) || (try? SocketAddress(ipAddress: host, port: port)) != nil,
+              engine.acceptsDatabase(database), engine != .clickhouse || !username.utf8.contains(58),
               !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               [host, username, database].allSatisfy({ $0.rangeOfCharacter(from: .controlCharacters) == nil }),
               !password.utf8.contains(0) else { throw DatabaseError.invalidConfiguration }
@@ -58,7 +56,8 @@ public struct DatabaseConfiguration: Sendable, CustomStringConvertible, CustomDe
         self.port = port
         self.username = username
         self.password = password
-        self.database = database
+        self.database = engine == .cockroachdb && database.isEmpty ? "defaultdb" : database
+        self.tlsCACertificateDER = tlsCACertificateDER
         self.useTLS = useTLS
         self.connectTimeout = connectTimeout
     }
@@ -75,7 +74,7 @@ public enum DatabaseError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidConfiguration: "Invalid database connection settings."
-        case .invalidQuery: "Provide SQL and a valid result limit and timeout."
+        case .invalidQuery: "Provide a valid query or command, result limit and timeout."
         case .busy: "A query is already running."
         case .connectionFailed: "Could not connect to the database server."
         case .authenticationFailed: "Database authentication failed."
@@ -94,8 +93,8 @@ protocol DatabaseDriver: Sendable {
     func query(_ sql: String, limit: Int) async throws -> DatabaseResult
 }
 
-/// One authenticated session. Transactions and other session state persist between queries.
-/// The client never retries SQL. Canceling a running statement closes the session.
+/// One authenticated session. The client never retries a statement or command.
+/// Cancellation and timeout close the session, even if a write already took effect.
 public final class DatabaseClient: @unchecked Sendable {
     private let driver: any DatabaseDriver
     private let lock = NSLock()
@@ -113,7 +112,12 @@ public final class DatabaseClient: @unchecked Sendable {
         let login = Task {
             do {
                 try Task.checkCancellation()
-                let type: any DatabaseDriver.Type = config.engine == .mysql ? MySQLDriver.self : PostgresDriver.self
+                let type: any DatabaseDriver.Type = switch config.engine {
+                case .mysql, .tidb: MySQLDriver.self
+                case .postgresql, .cockroachdb: PostgresDriver.self
+                case .redis: RedisDriver.self
+                case .clickhouse: ClickHouseDriver.self
+                }
                 let driver = try await type.connect(config, onClose: onClose)
                 let client = DatabaseClient(driver: driver)
                 guard client.isActive else { throw DatabaseError.closed }
@@ -149,13 +153,43 @@ public final class DatabaseClient: @unchecked Sendable {
 
     deinit { close() }
 
-    /// Runs raw SQL supplied by a trusted caller. Do not interpolate untrusted values.
+    /// Runs one SQL statement or Redis command supplied by a trusted caller. Do not interpolate untrusted values.
     /// The limit bounds retained rows, not the work done by the server. Use SQL LIMIT for that.
     public func query(_ sql: String, limit: Int = 500, timeout: Int = 60) async throws -> DatabaseResult {
         try Task.checkCancellation()
-        guard (1...10_000).contains(limit), (1...3600).contains(timeout),
+        guard (1...10_000).contains(limit),
               sql.utf8.count <= 4 * 1024 * 1024, !sql.utf8.contains(0),
               !sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw DatabaseError.invalidQuery }
+        return try await perform(timeout: timeout) { [driver] in
+            try await driver.query(sql, limit: limit)
+        }
+    }
+
+    /// Fetch a single SCAN batch. Continue until the returned cursor is "0",
+    /// even when a pattern produced no keys. Keys can contain arbitrary bytes.
+    public func scanRedisKeys(cursor: String = "0", pattern: String? = nil, timeout: Int = 60)
+        async throws -> (cursor: String, keys: [Data]) {
+        guard let redis = driver as? RedisDriver else { throw DatabaseError.invalidQuery }
+        return try await perform(timeout: timeout) {
+            try await redis.scan(cursor: cursor, pattern: pattern)
+        }
+    }
+
+    /// Fetch type, TTL and a bounded sample of a single Redis value.
+    public func previewRedisKey(_ key: Data, timeout: Int = 60) async throws -> DatabaseResult {
+        guard let redis = driver as? RedisDriver, key.count <= 4 * 1024 * 1024 else {
+            throw DatabaseError.invalidQuery
+        }
+        return try await perform(timeout: timeout) {
+            try await redis.preview(key: key)
+        }
+    }
+
+    /// A multi-command preview holds the same session lock and deadline as a single query.
+    private func perform<Value: Sendable>(timeout: Int, _ operation: @escaping @Sendable () async throws -> Value)
+        async throws -> Value {
+        try Task.checkCancellation()
+        guard (1...3600).contains(timeout) else { throw DatabaseError.invalidQuery }
         try lock.withLock {
             guard !closed, driver.isActive else { throw DatabaseError.closed }
             guard !querying else { throw DatabaseError.busy }
@@ -163,10 +197,10 @@ public final class DatabaseClient: @unchecked Sendable {
         }
         defer { lock.withLock { querying = false } }
         return try await withTaskCancellationHandler {
-            try await withThrowingTaskGroup(of: DatabaseResult.self) { group in
-                group.addTask { [driver] in
+            try await withThrowingTaskGroup(of: Value.self) { group in
+                group.addTask {
                     try Task.checkCancellation()
-                    return try await driver.query(sql, limit: limit)
+                    return try await operation()
                 }
                 group.addTask {
                     try await Task.sleep(for: .seconds(timeout))

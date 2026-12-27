@@ -8,6 +8,13 @@ public struct DatabaseResult: Equatable, Sendable {
     public let affectedRows: Int?
     /// Additional rows exceeded the configured row count or the result memory budget.
     public let truncated: Bool
+
+    init(columns: [String], rows: [[String?]], affectedRows: Int? = nil, truncated: Bool = false) {
+        self.columns = columns
+        self.rows = rows
+        self.affectedRows = affectedRows
+        self.truncated = truncated
+    }
 }
 
 // A driver delivers callbacks in order on its event loop. Only the completed

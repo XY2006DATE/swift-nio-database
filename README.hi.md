@@ -4,7 +4,7 @@
 
 [EasyConnection Protocols](https://github.com/XY2006DATE/EasyConnection-Protocols)
 
-`NIODatabaseAsync` में [MySQLNIO](https://github.com/vapor/mysql-nio) और [PostgresNIO](https://github.com/vapor/postgres-nio) की मदद से MySQL, MariaDB और PostgreSQL के लिए एक ही एसिंक्रोनस Swift API मिलता है। हर `DatabaseClient` प्रमाणीकरण के बाद एक सत्र चालू रखता है, जिससे अलग-अलग क्वेरी में एक ही ट्रांज़ैक्शन और अस्थायी टेबल का इस्तेमाल किया जा सकता है।
+`NIODatabaseAsync` से MySQL, MariaDB, PostgreSQL, Redis, ClickHouse, TiDB और CockroachDB में कनेक्शन, क्वेरी और डेटा प्रीव्यू के लिए एक ही एसिंक्रोनस Swift API मिलता है।
 
 ## Swift Package Manager से इंस्टॉल करें
 
@@ -12,7 +12,7 @@ Swift 6.2 या इससे नया संस्करण चाहिए।
 
 ```swift
 // पैकेज की निर्भरताएँ
-.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.1.1")
+.package(url: "https://github.com/XY2006DATE/swift-nio-database.git", from: "0.2.0")
 
 // टारगेट की निर्भरताएँ
 .product(name: "NIODatabaseAsync", package: "swift-nio-database")
@@ -36,8 +36,39 @@ func serverVersion(engine: DatabaseEngine, host: String, database: String,
     let client = try await DatabaseClient.connect(config)
     defer { client.close() }
 
-    let result = try await client.query("SELECT version() AS server_version", limit: 1)
+    let statement = engine == .redis ? "INFO server" : "SELECT version() AS server_version"
+    let result = try await client.query(statement, limit: 1)
+    if engine == .redis {
+        let info = result.rows.first?.first ?? nil
+        return info?.split(whereSeparator: { $0.isNewline })
+            .first(where: { $0.hasPrefix("redis_version:") })
+            .map { String($0.dropFirst("redis_version:".count)) }
+    }
     return result.rows.first?.first ?? nil
+}
+```
+
+## इंजन और डेटा ब्राउज़िंग
+
+- `.tidb` में MySQL प्रोटोकॉल और पोर्ट 4000 का उपयोग होता है। `.cockroachdb` में PostgreSQL प्रोटोकॉल और पोर्ट 26257 का उपयोग होता है। इसका डिफ़ॉल्ट डेटाबेस `defaultdb` है। PostgreSQL और CockroachDB में पहले चुने गए डेटाबेस से जुड़ें।
+- `.clickhouse` Apple प्लेटफ़ॉर्म पर HTTPS 8443 या HTTP 8123 का उपयोग करता है। `FORMAT` छोड़ दें। 600 सेकंड की निष्क्रियता के बाद फिर से जुड़ें। पंक्तियों की सीमा या 8 MiB पर पढ़ना बंद हो जाता है।
+- `.redis` में RESP2 और पोर्ट 6379 का उपयोग होता है। डेटाबेस खाली छोड़ें या `"2"` जैसी संख्या दें। एक बार में एक कमांड चलाएँ, जैसे `query("PING")`। सदस्यता उपलब्ध नहीं है। 8 MiB से बड़े जवाब पर कनेक्शन बंद होता है।
+- `DatabaseBrowseQuery` कैटलॉग और पेज के लिए SQL बनाता है। Redis में कर्सर `"0"` आने तक `SCAN` जारी रखें।
+
+```swift
+func listTables(_ client: DatabaseClient, engine: DatabaseEngine, database: String) async throws -> DatabaseResult {
+    let request = DatabaseBrowseQuery.tables(database: database)
+    return try await client.query(request.sql(for: engine))
+}
+
+func previewFirstKey(_ redis: DatabaseClient) async throws -> DatabaseResult? {
+    var cursor = "0"
+    repeat {
+        let page = try await redis.scanRedisKeys(cursor: cursor, pattern: "user:*")
+        if let key = page.keys.first { return try await redis.previewRedisKey(key) }
+        cursor = page.cursor
+    } while cursor != "0"
+    return nil
 }
 ```
 
@@ -45,12 +76,14 @@ func serverVersion(engine: DatabaseEngine, host: String, database: String,
 
 - `query` सीधे SQL चलाता है। इसका इस्तेमाल सिर्फ़ भरोसेमंद परिवेश में करें। अविश्वसनीय स्रोतों से मिले इनपुट को SQL में कभी न जोड़ें। खाते को सिर्फ़ ज़रूरी अनुमतियाँ दें और पासवर्ड रिपॉज़िटरी से बाहर रखें। सर्वर के गड़बड़ी संदेशों में SQL के अंश हो सकते हैं, इसलिए उन्हें सीधे लॉग में न लिखें।
 - एक बार में अधिकतम 4 MiB का एक SQL स्टेटमेंट चलाएँ। एक ही सत्र में एक साथ कई क्वेरी चलाने पर `DatabaseError.busy` मिलता है। डिफ़ॉल्ट समय सीमा कनेक्शन के लिए 20 सेकंड और क्वेरी के लिए 60 सेकंड है। चल रही क्वेरी रद्द होने या उसकी समय सीमा बीतने पर सत्र बंद हो जाता है। अगली क्वेरी से पहले फिर से कनेक्ट करें। क्लाइंट अपने आप दोबारा कोशिश नहीं करता। डेटा में बदलाव पहले ही लागू हो चुके हो सकते हैं।
-- `limit` का डिफ़ॉल्ट मान 500 पंक्तियाँ है। इसे 1 से 10,000 तक सेट कर सकते हैं। पंक्तियों का डेटा रखने के लिए 8 MiB की सीमा है। इनमें से कोई भी सीमा पार होने पर `truncated` का मान `true` हो जाता है। क्लाइंट बचा हुआ जवाब भी पूरा पढ़ता है। सर्वर से भेजी जाने वाली पंक्तियों की संख्या घटाने के लिए SQL में `LIMIT` लगाएँ।
+- `limit` का डिफ़ॉल्ट मान 500 पंक्तियाँ है। इसे 1 से 10,000 तक सेट कर सकते हैं। पंक्तियों का डेटा रखने के लिए 8 MiB की सीमा है। इनमें से कोई भी सीमा पार होने पर `truncated` का मान `true` हो जाता है। सर्वर से भेजी जाने वाली पंक्तियों की संख्या घटाने के लिए SQL में `LIMIT` लगाएँ।
 - `columns` में कॉलम का क्रम और दोहराए गए नाम बने रहते हैं। `rows` में `nil` का मतलब SQL `NULL` है, जो खाली स्ट्रिंग से अलग है। बाइनरी मानों के हेक्साडेसिमल प्रीव्यू में अधिकतम 8,192 बाइट दिखते हैं। PostgreSQL में कोई पंक्ति न मिलने पर कॉलम के नाम उपलब्ध नहीं होते। `timestamptz` के मान UTC में दिखते हैं।
 
 ## टेस्ट
 
 ऑफ़लाइन टेस्ट के लिए `swift test` चलाएँ।
+
+स्थानीय टेस्ट के लिए `scripts/test-redis-integration.sh`, `scripts/test-clickhouse-integration.sh` और [CompatibleSQLTests.swift](Tests/NIODatabaseAsyncTests/CompatibleSQLTests.swift) देखें।
 
 इंटीग्रेशन टेस्ट के लिए `127.0.0.1` पर अस्थायी इंस्टेंस तैयार करें। हर चुने गए इंजन के लिए `MYSQL_TEST_PORT`, `MARIADB_TEST_PORT` या `POSTGRES_TEST_PORT` सेट करें। फिर `DB_TEST_USERNAME`, `DB_TEST_PASSWORD` और `DB_TEST_DATABASE` सेट करके `swift test` चलाएँ। पासवर्ड से प्रमाणीकरण और अस्थायी टेबल बनाने की अनुमति ज़रूरी है। सामान्य जाँच TLS बंद रखकर होती है। एक अलग टेस्ट में यह जाँचा जाता है कि `127.0.0.1` के लिए भरोसेमंद प्रमाणपत्र न होने पर TLS कनेक्शन विफल हो।
 
@@ -58,4 +91,4 @@ func serverVersion(engine: DatabaseEngine, host: String, database: String,
 
 ## लाइसेंस और निर्भरताएँ
 
-[Apache 2.0](LICENSE.txt) · [Package.swift](Package.swift) · [SwiftNIO](https://github.com/apple/swift-nio) · [NIOSSL](https://github.com/apple/swift-nio-ssl) · [Swift Log](https://github.com/apple/swift-log)
+[Apache 2.0](LICENSE.txt) · [Package.swift](Package.swift) · [SwiftNIO](https://github.com/apple/swift-nio) · [NIOSSL](https://github.com/apple/swift-nio-ssl) · [Swift Log](https://github.com/apple/swift-log) · [MySQLNIO](https://github.com/vapor/mysql-nio) · [PostgresNIO](https://github.com/vapor/postgres-nio)

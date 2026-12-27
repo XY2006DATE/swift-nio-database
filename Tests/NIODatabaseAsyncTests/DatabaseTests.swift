@@ -4,12 +4,12 @@ import XCTest
 
 final class DatabaseTests: XCTestCase, @unchecked Sendable {
     func testConfiguration() throws {
-        for engine in [DatabaseEngine.mysql, .postgresql] {
+        for engine in DatabaseEngine.allCases {
             let config = try DatabaseConfiguration(engine: engine, host: "::1", username: "reader", password: "secret")
             XCTAssertTrue(config.useTLS)
-            XCTAssertEqual(config.port, engine == .mysql ? 3306 : 5432)
+            XCTAssertEqual(config.port, engine.defaultPort)
             XCTAssertFalse(String(reflecting: config).contains("secret"))
-            for host in ["", "my host", "user:secret@host", "host/path", "host\0"] {
+            for host in ["", "my host", "user:secret@host", "host/path", "db:1234", "host%2fpath", "host\0"] {
                 XCTAssertThrowsError(try DatabaseConfiguration(engine: engine, host: host, username: "db", password: ""))
             }
             XCTAssertThrowsError(try DatabaseConfiguration(engine: engine, host: "db", port: 65536, username: "db", password: ""))
@@ -18,7 +18,7 @@ final class DatabaseTests: XCTestCase, @unchecked Sendable {
     }
 
     func testTLSConfiguration() throws {
-        for engine in [DatabaseEngine.mysql, .postgresql] {
+        for engine in DatabaseEngine.allCases {
             func settings(tls: Bool = true, ca: Data? = nil) throws -> DatabaseConfiguration {
                 try DatabaseConfiguration(engine: engine, host: "localhost", username: "reader", password: "",
                                           useTLS: tls, tlsCACertificateDER: ca)
